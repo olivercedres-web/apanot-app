@@ -1,0 +1,338 @@
+/**
+ * API de APANOT en Cloudflare Workers.
+ * - Público: listado y ficha de animales, envío de solicitudes y fotos.
+ * - Backoffice (Authorization: Bearer <ADMIN_PASSWORD>): CRUD de animales, subida de fotos y gestión de solicitudes.
+ * El resto de rutas las sirve el binding ASSETS (la web Angular compilada).
+ */
+
+export interface Env {
+  DB: D1Database;
+  PHOTOS: R2Bucket;
+  ASSETS: Fetcher;
+  ADMIN_PASSWORD?: string;
+  DEMO_MODE?: string;
+}
+
+type Species = 'dog' | 'cat';
+type Size = 'small' | 'medium' | 'large';
+type AgeGroup = 'puppy' | 'adult' | 'senior';
+type AnimalStatus = 'available' | 'reserved' | 'adopted';
+type RequestType = 'adoption' | 'sponsorship' | 'volunteer';
+type RequestStatus = 'new' | 'contacted' | 'approved' | 'rejected';
+
+interface AnimalRow {
+  id: number;
+  name: string;
+  species: Species;
+  sex: 'male' | 'female';
+  size: Size;
+  age_group: AgeGroup;
+  age_text: string;
+  description: string;
+  good_with_dogs: number | null;
+  good_with_cats: number | null;
+  good_with_kids: number | null;
+  status: AnimalStatus;
+  urgent: number;
+  photo_key: string | null;
+  arrived_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+const SPECIES: Species[] = ['dog', 'cat'];
+const SIZES: Size[] = ['small', 'medium', 'large'];
+const AGE_GROUPS: AgeGroup[] = ['puppy', 'adult', 'senior'];
+const ANIMAL_STATUSES: AnimalStatus[] = ['available', 'reserved', 'adopted'];
+const REQUEST_TYPES: RequestType[] = ['adoption', 'sponsorship', 'volunteer'];
+const REQUEST_STATUSES: RequestStatus[] = ['new', 'contacted', 'approved', 'rejected'];
+const MAX_PHOTO_BYTES = 5 * 1024 * 1024;
+const PHOTO_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
+
+class HttpError extends Error {
+  constructor(public status: number, message: string) {
+    super(message);
+  }
+}
+
+function json(data: unknown, status = 200): Response {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+  });
+}
+
+/** Convierte una fila de D1 en el objeto que espera la web. */
+function toAnimal(row: AnimalRow) {
+  const flag = (v: number | null) => (v === null ? null : v === 1);
+  return {
+    id: row.id,
+    name: row.name,
+    species: row.species,
+    sex: row.sex,
+    size: row.size,
+    ageGroup: row.age_group,
+    ageText: row.age_text,
+    description: row.description,
+    goodWithDogs: flag(row.good_with_dogs),
+    goodWithCats: flag(row.good_with_cats),
+    goodWithKids: flag(row.good_with_kids),
+    status: row.status,
+    urgent: row.urgent === 1,
+    photoUrl: row.photo_key ? `/api/photos/${encodeURIComponent(row.photo_key)}` : null,
+    arrivedAt: row.arrived_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+async function readJson<T>(request: Request): Promise<T> {
+  try {
+    return (await request.json()) as T;
+  } catch {
+    throw new HttpError(400, 'El cuerpo de la petición no es JSON válido');
+  }
+}
+
+function text(value: unknown, field: string, { required = true, max = 2000 } = {}): string {
+  const v = typeof value === 'string' ? value.trim() : '';
+  if (required && !v) throw new HttpError(400, `Falta el campo «${field}»`);
+  if (v.length > max) throw new HttpError(400, `El campo «${field}» es demasiado largo`);
+  return v;
+}
+
+function oneOf<T extends string>(value: unknown, allowed: readonly T[], field: string): T {
+  if (typeof value !== 'string' || !allowed.includes(value as T)) {
+    throw new HttpError(400, `Valor no válido para «${field}»`);
+  }
+  return value as T;
+}
+
+function triState(value: unknown): number | null {
+  if (value === true) return 1;
+  if (value === false) return 0;
+  return null;
+}
+
+function isEmail(value: string): boolean {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value);
+}
+
+/** Comparación en tiempo constante para la clave del backoffice. */
+function safeEqual(a: string, b: string): boolean {
+  const enc = new TextEncoder();
+  const x = enc.encode(a);
+  const y = enc.encode(b);
+  let diff = x.length ^ y.length;
+  for (let i = 0; i < Math.max(x.length, y.length); i++) diff |= (x[i] ?? 0) ^ (y[i] ?? 0);
+  return diff === 0;
+}
+
+function requireAdmin(request: Request, env: Env): void {
+  if (!env.ADMIN_PASSWORD) throw new HttpError(503, 'Falta configurar ADMIN_PASSWORD');
+  const header = request.headers.get('authorization') ?? '';
+  const token = header.startsWith('Bearer ') ? header.slice(7) : '';
+  if (!token || !safeEqual(token, env.ADMIN_PASSWORD)) throw new HttpError(401, 'Clave incorrecta');
+}
+
+function parseAnimalBody(body: Record<string, unknown>) {
+  return {
+    name: text(body['name'], 'nombre', { max: 60 }),
+    species: oneOf(body['species'], SPECIES, 'especie'),
+    sex: oneOf(body['sex'], ['male', 'female'] as const, 'sexo'),
+    size: oneOf(body['size'], SIZES, 'tamaño'),
+    ageGroup: oneOf(body['ageGroup'], AGE_GROUPS, 'edad'),
+    ageText: text(body['ageText'], 'edad aproximada', { required: false, max: 40 }),
+    description: text(body['description'], 'descripción', { required: false, max: 2000 }),
+    goodWithDogs: triState(body['goodWithDogs']),
+    goodWithCats: triState(body['goodWithCats']),
+    goodWithKids: triState(body['goodWithKids']),
+    status: oneOf(body['status'] ?? 'available', ANIMAL_STATUSES, 'estado'),
+    urgent: body['urgent'] === true ? 1 : 0,
+    arrivedAt: text(body['arrivedAt'], 'fecha de llegada', { required: false, max: 10 }) || null,
+  };
+}
+
+async function getAnimal(env: Env, id: number): Promise<AnimalRow> {
+  const row = await env.DB.prepare('SELECT * FROM animals WHERE id = ?').bind(id).first<AnimalRow>();
+  if (!row) throw new HttpError(404, 'Animal no encontrado');
+  return row;
+}
+
+async function route(request: Request, env: Env, url: URL): Promise<Response> {
+  const { pathname } = url;
+  const method = request.method;
+  const parts = pathname.replace(/^\/api\/?/, '').split('/').filter(Boolean);
+
+  // ---------- Público ----------
+  if (method === 'GET' && parts[0] === 'config' && parts.length === 1) {
+    return json({ demo: env.DEMO_MODE === 'true' });
+  }
+
+  if (method === 'GET' && parts[0] === 'animals' && parts.length === 1) {
+    const where: string[] = [];
+    const params: unknown[] = [];
+    const species = url.searchParams.get('species');
+    const size = url.searchParams.get('size');
+    const age = url.searchParams.get('age');
+    const includeAdopted = url.searchParams.get('includeAdopted') === 'true';
+    if (species) { where.push('species = ?'); params.push(oneOf(species, SPECIES, 'especie')); }
+    if (size) { where.push('size = ?'); params.push(oneOf(size, SIZES, 'tamaño')); }
+    if (age) { where.push('age_group = ?'); params.push(oneOf(age, AGE_GROUPS, 'edad')); }
+    if (!includeAdopted) where.push("status != 'adopted'");
+    const sql = `SELECT * FROM animals ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
+                 ORDER BY urgent DESC, CASE status WHEN 'available' THEN 0 WHEN 'reserved' THEN 1 ELSE 2 END, arrived_at ASC`;
+    const { results } = await env.DB.prepare(sql).bind(...params).all<AnimalRow>();
+    return json(results.map(toAnimal));
+  }
+
+  if (method === 'GET' && parts[0] === 'animals' && parts.length === 2) {
+    const id = Number(parts[1]);
+    if (!Number.isInteger(id)) throw new HttpError(400, 'Id no válido');
+    return json(toAnimal(await getAnimal(env, id)));
+  }
+
+  if (method === 'GET' && parts[0] === 'photos' && parts.length === 2) {
+    const object = await env.PHOTOS.get(decodeURIComponent(parts[1]));
+    if (!object) throw new HttpError(404, 'Foto no encontrada');
+    const headers = new Headers();
+    object.writeHttpMetadata(headers);
+    headers.set('etag', object.httpEtag);
+    headers.set('cache-control', 'public, max-age=86400');
+    return new Response(object.body, { headers });
+  }
+
+  if (method === 'POST' && parts[0] === 'requests' && parts.length === 1) {
+    const body = await readJson<Record<string, unknown>>(request);
+    if (body['website']) return json({ ok: true }); // campo trampa contra bots
+    if (body['consent'] !== true) throw new HttpError(400, 'Hace falta aceptar la política de privacidad');
+    const type = oneOf(body['type'], REQUEST_TYPES, 'tipo');
+    const name = text(body['name'], 'nombre', { max: 100 });
+    const email = text(body['email'], 'correo', { max: 120 });
+    if (!isEmail(email)) throw new HttpError(400, 'El correo no parece válido');
+    const phone = text(body['phone'], 'teléfono', { required: type === 'adoption', max: 30 });
+    const message = text(body['message'], 'mensaje', { required: false, max: 2000 });
+    let animalId: number | null = null;
+    if (body['animalId'] !== undefined && body['animalId'] !== null) {
+      animalId = Number(body['animalId']);
+      const animal = await getAnimal(env, animalId);
+      if (animal.status === 'adopted') throw new HttpError(409, `${animal.name} ya ha sido adoptado`);
+    }
+    const answers = typeof body['answers'] === 'object' && body['answers'] !== null ? body['answers'] : {};
+    const data = JSON.stringify(answers);
+    if (data.length > 5000) throw new HttpError(400, 'Demasiados datos en el cuestionario');
+    const res = await env.DB.prepare(
+      'INSERT INTO requests (animal_id, type, name, email, phone, message, data) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id',
+    ).bind(animalId, type, name, email, phone, message, data).first<{ id: number }>();
+    return json({ ok: true, id: res?.id }, 201);
+  }
+
+  // ---------- Backoffice ----------
+  if (parts[0] === 'admin') {
+    requireAdmin(request, env);
+
+    if (method === 'POST' && parts[1] === 'login' && parts.length === 2) {
+      return json({ ok: true });
+    }
+
+    if (parts[1] === 'animals') {
+      if (method === 'GET' && parts.length === 2) {
+        const { results } = await env.DB.prepare('SELECT * FROM animals ORDER BY updated_at DESC').all<AnimalRow>();
+        return json(results.map(toAnimal));
+      }
+      if (method === 'POST' && parts.length === 2) {
+        const a = parseAnimalBody(await readJson(request));
+        const row = await env.DB.prepare(
+          `INSERT INTO animals (name, species, sex, size, age_group, age_text, description, good_with_dogs, good_with_cats, good_with_kids, status, urgent, arrived_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
+        ).bind(a.name, a.species, a.sex, a.size, a.ageGroup, a.ageText, a.description, a.goodWithDogs, a.goodWithCats, a.goodWithKids, a.status, a.urgent, a.arrivedAt)
+          .first<AnimalRow>();
+        return json(toAnimal(row!), 201);
+      }
+      const id = Number(parts[2]);
+      if (!Number.isInteger(id)) throw new HttpError(400, 'Id no válido');
+
+      if (method === 'PUT' && parts.length === 3) {
+        await getAnimal(env, id);
+        const a = parseAnimalBody(await readJson(request));
+        const row = await env.DB.prepare(
+          `UPDATE animals SET name = ?, species = ?, sex = ?, size = ?, age_group = ?, age_text = ?, description = ?,
+             good_with_dogs = ?, good_with_cats = ?, good_with_kids = ?, status = ?, urgent = ?, arrived_at = ?, updated_at = datetime('now')
+           WHERE id = ? RETURNING *`,
+        ).bind(a.name, a.species, a.sex, a.size, a.ageGroup, a.ageText, a.description, a.goodWithDogs, a.goodWithCats, a.goodWithKids, a.status, a.urgent, a.arrivedAt, id)
+          .first<AnimalRow>();
+        return json(toAnimal(row!));
+      }
+
+      if (method === 'DELETE' && parts.length === 3) {
+        const animal = await getAnimal(env, id);
+        if (animal.photo_key) await env.PHOTOS.delete(animal.photo_key);
+        await env.DB.prepare('DELETE FROM animals WHERE id = ?').bind(id).run();
+        return json({ ok: true });
+      }
+
+      if (method === 'POST' && parts[3] === 'photo' && parts.length === 4) {
+        const animal = await getAnimal(env, id);
+        const form = await request.formData();
+        const file = form.get('photo');
+        if (!(file instanceof File)) throw new HttpError(400, 'Falta la foto');
+        if (!PHOTO_TYPES.includes(file.type)) throw new HttpError(415, 'La foto debe ser JPG, PNG o WEBP');
+        if (file.size > MAX_PHOTO_BYTES) throw new HttpError(413, 'La foto no puede pasar de 5 MB');
+        const ext = file.type.split('/')[1];
+        const key = `animals/${id}-${crypto.randomUUID()}.${ext}`;
+        await env.PHOTOS.put(key, file.stream(), { httpMetadata: { contentType: file.type } });
+        if (animal.photo_key) await env.PHOTOS.delete(animal.photo_key);
+        const row = await env.DB.prepare(
+          "UPDATE animals SET photo_key = ?, updated_at = datetime('now') WHERE id = ? RETURNING *",
+        ).bind(key, id).first<AnimalRow>();
+        return json(toAnimal(row!));
+      }
+    }
+
+    if (parts[1] === 'requests') {
+      if (method === 'GET' && parts.length === 2) {
+        const status = url.searchParams.get('status');
+        const sql = `SELECT r.*, a.name AS animal_name FROM requests r LEFT JOIN animals a ON a.id = r.animal_id
+                     ${status ? 'WHERE r.status = ?' : ''} ORDER BY r.created_at DESC LIMIT 200`;
+        const stmt = env.DB.prepare(sql);
+        const { results } = await (status ? stmt.bind(oneOf(status, REQUEST_STATUSES, 'estado')) : stmt).all<Record<string, unknown>>();
+        return json(results.map((r) => ({
+          id: r['id'],
+          animalId: r['animal_id'],
+          animalName: r['animal_name'],
+          type: r['type'],
+          name: r['name'],
+          email: r['email'],
+          phone: r['phone'],
+          message: r['message'],
+          answers: JSON.parse(String(r['data'] ?? '{}')),
+          status: r['status'],
+          createdAt: r['created_at'],
+        })));
+      }
+      if (method === 'PATCH' && parts.length === 3) {
+        const id = Number(parts[2]);
+        const body = await readJson<Record<string, unknown>>(request);
+        const status = oneOf(body['status'], REQUEST_STATUSES, 'estado');
+        const res = await env.DB.prepare('UPDATE requests SET status = ? WHERE id = ?').bind(status, id).run();
+        if (!res.meta.changes) throw new HttpError(404, 'Solicitud no encontrada');
+        return json({ ok: true });
+      }
+    }
+  }
+
+  throw new HttpError(404, 'Ruta no encontrada');
+}
+
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    const url = new URL(request.url);
+    if (!url.pathname.startsWith('/api/')) return env.ASSETS.fetch(request);
+    try {
+      return await route(request, env, url);
+    } catch (err) {
+      if (err instanceof HttpError) return json({ error: err.message }, err.status);
+      console.error(err);
+      return json({ error: 'Error interno' }, 500);
+    }
+  },
+} satisfies ExportedHandler<Env>;

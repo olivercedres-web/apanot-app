@@ -1,0 +1,33 @@
+{
+  "name": "apanot-app",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Web y backoffice para el refugio de animales APANOT (Icod de los Vinos, Tenerife). Angular + Cloudflare Workers + D1 + R2.",
+  "scripts": {
+    "start": "ng serve --proxy-config proxy.conf.json",
+    "build": "ng build",
+    "dev:api": "ng build --configuration development && wrangler dev --port 8787",
+    "db:init": "wrangler d1 execute apanot --local --file=worker/schema.sql && wrangler d1 execute apanot --local --file=worker/seed.sql",
+    "db:init:remote": "wrangler d1 execute apanot --remote --file=worker/schema.sql && wrangler d1 execute apanot --remote --file=worker/seed.sql",
+    "typecheck:api": "tsc -p worker/tsconfig.json --noEmit",
+    "deploy": "ng build && wrangler deploy"
+  },
+  "dependencies": {
+    "@angular/common": "^21.0.0",
+    "@angular/compiler": "^21.0.0",
+    "@angular/core": "^21.0.0",
+    "@angular/forms": "^21.0.0",
+    "@angular/platform-browser": "^21.0.0",
+    "@angular/router": "^21.0.0",
+    "rxjs": "~7.8.0",
+    "tslib": "^2.8.0"
+  },
+  "devDependencies": {
+    "@angular/build": "^21.0.0",
+    "@angular/cli": "^21.0.0",
+    "@angular/compiler-cli": "^21.0.0",
+    "@cloudflare/workers-types": "^4.20250101.0",
+    "typescript": "~5.9.0",
+    "wrangler": "^4.0.0"
+  }
+}

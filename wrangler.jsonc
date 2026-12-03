@@ -1,0 +1,29 @@
+{
+  // Un solo Worker sirve la web Angular (assets) y la API (/api/*).
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "apanot-app",
+  "main": "worker/index.ts",
+  "compatibility_date": "2026-11-01",
+  "assets": {
+    "directory": "./dist/apanot/browser",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*"]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "apanot",
+      // Sustituye por el id que devuelve `npx wrangler d1 create apanot` (no hace falta para trabajar en local).
+      "database_id": "00000000-0000-0000-0000-000000000000"
+    }
+  ],
+  "r2_buckets": [
+    { "binding": "PHOTOS", "bucket_name": "apanot-fotos" }
+  ],
+  "vars": {
+    "DEMO_MODE": "true"
+  }
+  // La clave del backoffice NO va aquí: en local, crea un archivo .dev.vars con ADMIN_PASSWORD=...;
+  // en producción, `npx wrangler secret put ADMIN_PASSWORD`.
+}
