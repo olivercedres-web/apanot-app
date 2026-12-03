@@ -4,7 +4,9 @@ Web pública y panel de gestión para **APANOT Tenerife**, una asociación de vo
 
 Es un proyecto solidario: se ofrece al refugio sin coste. Mientras el refugio no lo revise, funciona en **modo demostración** con animales de ejemplo.
 
-> **EN** · Public website and admin panel for a no-kill animal shelter in Tenerife (Spain). Built with **Angular** (standalone components, signals, new control flow, zoneless) and a **TypeScript API on Cloudflare Workers** with **D1** (SQLite) and **R2** (photos). Pro bono project.
+**Demo en vivo:** https://apanot-app.olivercedres-web.workers.dev
+
+> **EN** · Public website and admin panel for a no-kill animal shelter in Tenerife (Spain). Built with **Angular** (standalone components, signals, new control flow, zoneless) and a **TypeScript API on Cloudflare Workers** with **D1** (SQLite) and **R2** (photos). Pro bono project. Live demo: https://apanot-app.olivercedres-web.workers.dev
 
 ## Qué hace
 
