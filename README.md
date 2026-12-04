@@ -67,11 +67,17 @@ npx wrangler secret put ADMIN_PASSWORD
 npm run deploy
 ```
 
+**Ponerla en marcha de verdad** (cuando el refugio la revise):
+
+1. En `wrangler.jsonc`, cambia `"DEMO_MODE": "true"` a `"false"` y vuelve a publicar. Con eso desaparece el aviso de demostración,
+   las páginas dejan de llevar `noindex` y se publican `/robots.txt` y `/sitemap.xml` con la ficha de cada animal en adopción.
+2. Para recibir un correo con cada solicitud: activa Email Routing en el dominio, verifica la dirección del refugio
+   y guárdala con `npx wrangler secret put AVISO_EMAIL`.
+
 ## Próximos pasos
 
 - Revisarlo con APANOT y cargar sus animales y fotos reales.
 - Cuentas individuales para cada voluntario en lugar de una clave compartida (por ejemplo, con Cloudflare Access).
-- Aviso por correo al refugio cuando llega una solicitud.
 - Política de privacidad y textos legales con los datos de la asociación.
 
 ## Licencia

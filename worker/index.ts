@@ -413,9 +413,11 @@ async function route(request: Request, env: Env, url: URL, ctx: ExecutionContext
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
+    if (url.pathname === '/robots.txt') return robotsTxt(env, url);
+    if (url.pathname === '/sitemap.xml') return sitemapXml(env, url);
     const ficha = url.pathname.match(/^\/animales\/(\d+)\/?$/);
-    if (ficha && request.method === 'GET') return animalPage(request, env, url, Number(ficha[1]));
-    if (!url.pathname.startsWith('/api/')) return env.ASSETS.fetch(request);
+    if (ficha && request.method === 'GET') return noIndexInDemo(env, await animalPage(request, env, url, Number(ficha[1])));
+    if (!url.pathname.startsWith('/api/')) return noIndexInDemo(env, await env.ASSETS.fetch(request));
     try {
       return await route(request, env, url, ctx);
     } catch (err) {
@@ -509,4 +511,50 @@ async function avisarSolicitud(
   } catch (err) {
     console.error('No se pudo enviar el aviso de la solicitud', r.id, err);
   }
+}
+
+// ---------- Buscadores ----------
+// En modo demostración (animales de ejemplo) nada se indexa: así Google no muestra animales
+// ficticios con el nombre del refugio. Al poner DEMO_MODE a "false", la web se abre a los buscadores.
+
+const isDemo = (env: Env) => env.DEMO_MODE === 'true';
+
+/** Añade X-Robots-Tag: noindex a las páginas mientras la web esté en modo demostración. */
+function noIndexInDemo(env: Env, res: Response): Response {
+  if (!isDemo(env) || !(res.headers.get('content-type') ?? '').includes('text/html')) return res;
+  const out = new Response(res.body, res);
+  out.headers.set('x-robots-tag', 'noindex, nofollow');
+  return out;
+}
+
+function robotsTxt(env: Env, url: URL): Response {
+  const body = isDemo(env)
+    ? ['# Versión de demostración: las páginas llevan noindex.', 'User-agent: *', 'Allow: /', '']
+    : ['User-agent: *', 'Disallow: /admin', 'Disallow: /api/', '', `Sitemap: ${url.origin}/sitemap.xml`, ''];
+  return new Response(body.join('\n'), {
+    headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'public, max-age=3600' },
+  });
+}
+
+/** Sitemap con las páginas públicas y la ficha de cada animal que sigue buscando hogar. */
+async function sitemapXml(env: Env, url: URL): Promise<Response> {
+  if (isDemo(env)) return new Response('No disponible en la versión de demostración', { status: 404 });
+  const { results } = await env.DB.prepare(
+    "SELECT id, updated_at FROM animals WHERE status != 'adopted' ORDER BY id",
+  ).all<{ id: number; updated_at: string }>();
+  const entry = (path: string, lastmod?: string) =>
+    `  <url><loc>${url.origin}${path}</loc>${lastmod ? `<lastmod>${lastmod.slice(0, 10)}</lastmod>` : ''}</url>`;
+  const xml = [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">',
+    entry('/'),
+    entry('/animales'),
+    entry('/ayudar'),
+    ...results.map((a) => entry(`/animales/${a.id}`, a.updated_at)),
+    '</urlset>',
+    '',
+  ].join('\n');
+  return new Response(xml, {
+    headers: { 'content-type': 'application/xml; charset=utf-8', 'cache-control': 'public, max-age=3600' },
+  });
 }

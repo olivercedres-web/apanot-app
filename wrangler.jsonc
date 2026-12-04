@@ -8,7 +8,9 @@
     "directory": "./dist/apanot/browser",
     "binding": "ASSETS",
     "not_found_handling": "single-page-application",
-    "run_worker_first": ["/api/*", "/animales/*"]
+    // El Worker va primero en todas las rutas: API, fichas con vista previa, robots.txt, sitemap
+    // y la cabecera noindex mientras la web esté en modo demostración.
+    "run_worker_first": true
   },
   "d1_databases": [
     {
