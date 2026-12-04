@@ -38,7 +38,6 @@ export class AdminShell {
   private readonly router = inject(Router);
 
   logout(): void {
-    this.auth.logout();
-    this.router.navigateByUrl('/admin/entrar');
+    this.auth.logout().subscribe(() => this.router.navigateByUrl('/admin/entrar'));
   }
 }

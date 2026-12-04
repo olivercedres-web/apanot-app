@@ -1,7 +1,7 @@
 /**
  * API de APANOT en Cloudflare Workers.
  * - Público: listado y ficha de animales, envío de solicitudes y fotos.
- * - Backoffice (Authorization: Bearer <ADMIN_PASSWORD>): CRUD de animales, subida de fotos y gestión de solicitudes.
+ * - Backoffice (cookie de sesión firmada tras POST /api/admin/login): CRUD de animales, subida de fotos y gestión de solicitudes.
  * El resto de rutas las sirve el binding ASSETS (la web Angular compilada).
  */
 
@@ -144,11 +144,58 @@ async function rateLimit(limiter: RateLimit | undefined, request: Request, messa
   if (!success) throw new HttpError(429, message);
 }
 
-function requireAdmin(request: Request, env: Env): void {
+// ---------- Sesión del backoffice ----------
+// Tras entrar con la clave, el navegador guarda una cookie firmada (HMAC-SHA256) que el JavaScript
+// de la página no puede leer (HttpOnly) y que solo se envía a /api/admin desde esta web (SameSite=Strict).
+// La firma se deriva de ADMIN_PASSWORD: cambiar la clave cierra todas las sesiones abiertas.
+
+const SESSION_COOKIE = 'apanot_sesion';
+const SESSION_HOURS = 8;
+
+const b64url = (bytes: Uint8Array) =>
+  btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const unb64url = (s: string) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
+
+function sessionKey(env: Env): Promise<CryptoKey> {
+  const raw = new TextEncoder().encode(`apanot-sesion:${env.ADMIN_PASSWORD}`);
+  return crypto.subtle.importKey('raw', raw, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
+}
+
+async function createSession(env: Env): Promise<string> {
+  const body = b64url(new TextEncoder().encode(JSON.stringify({ exp: Date.now() + SESSION_HOURS * 3600e3 })));
+  const sig = new Uint8Array(await crypto.subtle.sign('HMAC', await sessionKey(env), new TextEncoder().encode(body)));
+  return `${body}.${b64url(sig)}`;
+}
+
+async function validSession(request: Request, env: Env): Promise<boolean> {
+  const cookie = request.headers.get('cookie') ?? '';
+  const value = cookie.split(/;\s*/).find((c) => c.startsWith(`${SESSION_COOKIE}=`))?.slice(SESSION_COOKIE.length + 1);
+  const [body, sig] = (value ?? '').split('.');
+  if (!body || !sig) return false;
+  try {
+    const ok = await crypto.subtle.verify('HMAC', await sessionKey(env), unb64url(sig), new TextEncoder().encode(body));
+    if (!ok) return false;
+    const { exp } = JSON.parse(new TextDecoder().decode(unb64url(body))) as { exp: number };
+    return typeof exp === 'number' && Date.now() < exp;
+  } catch {
+    return false;
+  }
+}
+
+function sessionCookie(value: string, maxAge: number): string {
+  return `${SESSION_COOKIE}=${value}; Path=/api/admin; HttpOnly; Secure; SameSite=Strict; Max-Age=${maxAge}`;
+}
+
+/** Las peticiones que cambian datos tienen que venir de esta misma web (defensa extra contra CSRF). */
+function requireSameOrigin(request: Request, url: URL): void {
+  if (request.method === 'GET' || request.method === 'HEAD') return;
+  const origin = request.headers.get('origin');
+  if (origin && origin !== url.origin) throw new HttpError(403, 'Origen no permitido');
+}
+
+async function requireAdmin(request: Request, env: Env): Promise<void> {
   if (!env.ADMIN_PASSWORD) throw new HttpError(503, 'Falta configurar ADMIN_PASSWORD');
-  const header = request.headers.get('authorization') ?? '';
-  const token = header.startsWith('Bearer ') ? header.slice(7) : '';
-  if (!token || !safeEqual(token, env.ADMIN_PASSWORD)) throw new HttpError(401, 'Clave incorrecta');
+  if (!(await validSession(request, env))) throw new HttpError(401, 'La sesión ha caducado. Vuelve a entrar.');
 }
 
 function parseAnimalBody(body: Record<string, unknown>) {
@@ -250,9 +297,27 @@ async function route(request: Request, env: Env, url: URL, ctx: ExecutionContext
   // ---------- Backoffice ----------
   if (parts[0] === 'admin') {
     await rateLimit(env.ADMIN_LIMITER, request, 'Demasiados intentos. Espera un minuto.');
-    requireAdmin(request, env);
+    requireSameOrigin(request, url);
 
     if (method === 'POST' && parts[1] === 'login' && parts.length === 2) {
+      if (!env.ADMIN_PASSWORD) throw new HttpError(503, 'Falta configurar ADMIN_PASSWORD');
+      const body = await readJson<Record<string, unknown>>(request);
+      const password = typeof body['password'] === 'string' ? body['password'] : '';
+      if (!password || !safeEqual(password, env.ADMIN_PASSWORD)) throw new HttpError(401, 'Clave incorrecta');
+      const res = json({ ok: true });
+      res.headers.append('set-cookie', sessionCookie(await createSession(env), SESSION_HOURS * 3600));
+      return res;
+    }
+
+    if (method === 'POST' && parts[1] === 'logout' && parts.length === 2) {
+      const res = json({ ok: true });
+      res.headers.append('set-cookie', sessionCookie('', 0));
+      return res;
+    }
+
+    await requireAdmin(request, env);
+
+    if (method === 'GET' && parts[1] === 'session' && parts.length === 2) {
       return json({ ok: true });
     }
 

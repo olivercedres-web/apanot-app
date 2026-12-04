@@ -30,7 +30,15 @@ export class ApiService {
 
   // ----- Backoffice -----
   login(password: string): Observable<{ ok: boolean }> {
-    return this.http.post<{ ok: boolean }>('/api/admin/login', {}, { headers: { authorization: `Bearer ${password}` } });
+    return this.http.post<{ ok: boolean }>('/api/admin/login', { password });
+  }
+
+  logout(): Observable<{ ok: boolean }> {
+    return this.http.post<{ ok: boolean }>('/api/admin/logout', {});
+  }
+
+  session(): Observable<{ ok: boolean }> {
+    return this.http.get<{ ok: boolean }>('/api/admin/session');
   }
 
   adminAnimals(): Observable<Animal[]> {
