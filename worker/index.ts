@@ -14,6 +14,12 @@ export interface Env {
   /** Límites por IP (Rate Limiting de Workers). Opcionales: sin binding no se limita. */
   FORM_LIMITER?: RateLimit;
   ADMIN_LIMITER?: RateLimit;
+  /** Aviso por correo de cada solicitud nueva (gratis: solo a direcciones verificadas en Email Routing). */
+  AVISOS?: SendEmail;
+  /** Dirección verificada que recibe los avisos (secreto, fuera del repositorio). */
+  AVISO_EMAIL?: string;
+  /** Remitente, de un dominio con Email Routing. Por defecto avisos@olivercedres.es. */
+  AVISO_REMITENTE?: string;
 }
 
 type Species = 'dog' | 'cat';
@@ -169,7 +175,7 @@ async function getAnimal(env: Env, id: number): Promise<AnimalRow> {
   return row;
 }
 
-async function route(request: Request, env: Env, url: URL): Promise<Response> {
+async function route(request: Request, env: Env, url: URL, ctx: ExecutionContext): Promise<Response> {
   const { pathname } = url;
   const method = request.method;
   const parts = pathname.replace(/^\/api\/?/, '').split('/').filter(Boolean);
@@ -224,9 +230,11 @@ async function route(request: Request, env: Env, url: URL): Promise<Response> {
     const phone = text(body['phone'], 'teléfono', { required: type === 'adoption', max: 30 });
     const message = text(body['message'], 'mensaje', { required: false, max: 2000 });
     let animalId: number | null = null;
+    let animalName: string | null = null;
     if (body['animalId'] !== undefined && body['animalId'] !== null) {
       animalId = Number(body['animalId']);
       const animal = await getAnimal(env, animalId);
+      animalName = animal.name;
       if (animal.status === 'adopted') throw new HttpError(409, `${animal.name} ya ha sido adoptado`);
     }
     const answers = typeof body['answers'] === 'object' && body['answers'] !== null ? body['answers'] : {};
@@ -235,6 +243,7 @@ async function route(request: Request, env: Env, url: URL): Promise<Response> {
     const res = await env.DB.prepare(
       'INSERT INTO requests (animal_id, type, name, email, phone, message, data) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id',
     ).bind(animalId, type, name, email, phone, message, data).first<{ id: number }>();
+    ctx.waitUntil(avisarSolicitud(env, url.origin, { id: res?.id, type, name, email, phone, message, animalName, answers }));
     return json({ ok: true, id: res?.id }, 201);
   }
 
@@ -337,13 +346,13 @@ async function route(request: Request, env: Env, url: URL): Promise<Response> {
 }
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     const ficha = url.pathname.match(/^\/animales\/(\d+)\/?$/);
     if (ficha && request.method === 'GET') return animalPage(request, env, url, Number(ficha[1]));
     if (!url.pathname.startsWith('/api/')) return env.ASSETS.fetch(request);
     try {
-      return await route(request, env, url);
+      return await route(request, env, url, ctx);
     } catch (err) {
       if (err instanceof HttpError) return json({ error: err.message }, err.status);
       console.error(err);
@@ -392,5 +401,47 @@ async function animalPage(request: Request, env: Env, url: URL, id: number): Pro
   } catch (err) {
     console.error(err);
     return page;
+  }
+}
+
+const REQUEST_LABELS: Record<RequestType, string> = {
+  adoption: 'Adopción',
+  sponsorship: 'Apadrinamiento',
+  volunteer: 'Voluntariado',
+};
+
+/** Manda a AVISO_EMAIL un resumen de la solicitud nueva. Si falta la configuración, no hace nada. */
+async function avisarSolicitud(
+  env: Env,
+  origin: string,
+  r: { id?: number; type: RequestType; name: string; email: string; phone: string; message: string; animalName: string | null; answers: object },
+): Promise<void> {
+  if (!env.AVISOS || !env.AVISO_EMAIL) return;
+  const tipo = REQUEST_LABELS[r.type];
+  const respuestas = Object.entries(r.answers as Record<string, unknown>)
+    .filter(([, v]) => v !== '' && v !== null && v !== undefined)
+    .map(([k, v]) => `  ${k}: ${typeof v === 'object' ? JSON.stringify(v) : String(v)}`);
+  const lineas = [
+    `Nueva solicitud de ${tipo.toLowerCase()}${r.animalName ? ` para ${r.animalName}` : ''}.`,
+    '',
+    `Nombre: ${r.name}`,
+    `Correo: ${r.email}`,
+    ...(r.phone ? [`Teléfono: ${r.phone}`] : []),
+    ...(r.message ? ['', 'Mensaje:', r.message] : []),
+    ...(respuestas.length ? ['', 'Cuestionario:', ...respuestas] : []),
+    '',
+    `Ver y gestionar en el backoffice: ${origin}/admin/solicitudes`,
+    'Responde a este correo para escribir directamente a la persona.',
+  ];
+  try {
+    await env.AVISOS.send({
+      from: { email: env.AVISO_REMITENTE || 'avisos@olivercedres.es', name: 'APANOT · Solicitudes' },
+      to: env.AVISO_EMAIL,
+      replyTo: r.email,
+      subject: `${tipo}${r.animalName ? ` · ${r.animalName}` : ''}: ${r.name}`,
+      text: lineas.join('\n'),
+    });
+  } catch (err) {
+    console.error('No se pudo enviar el aviso de la solicitud', r.id, err);
   }
 }

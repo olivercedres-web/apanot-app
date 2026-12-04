@@ -25,6 +25,9 @@
   "r2_buckets": [
     { "binding": "PHOTOS", "bucket_name": "apanot-fotos" }
   ],
+  // Aviso por correo de cada solicitud nueva. Gratis: solo envía a direcciones verificadas en Email Routing.
+  // La dirección que recibe va en el secreto AVISO_EMAIL (no en el repositorio).
+  "send_email": [{ "name": "AVISOS" }],
   "vars": {
     "DEMO_MODE": "true"
   }
