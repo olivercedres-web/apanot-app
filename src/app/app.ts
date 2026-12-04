@@ -60,6 +60,7 @@ import { ApiService } from './core/api';
         </div>
         <div class="wrap footer-bottom">
           <span>© APANOT Tenerife</span>
+          <span>Web hecha por <a href="https://olivercedres.es/">Oliver Cedres</a></span>
           <a routerLink="/admin">Acceso voluntarios</a>
         </div>
       </footer>
