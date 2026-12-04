@@ -11,6 +11,9 @@ export interface Env {
   ASSETS: Fetcher;
   ADMIN_PASSWORD?: string;
   DEMO_MODE?: string;
+  /** Límites por IP (Rate Limiting de Workers). Opcionales: sin binding no se limita. */
+  FORM_LIMITER?: RateLimit;
+  ADMIN_LIMITER?: RateLimit;
 }
 
 type Species = 'dog' | 'cat';
@@ -127,6 +130,14 @@ function safeEqual(a: string, b: string): boolean {
   return diff === 0;
 }
 
+/** Corta con 429 si esta IP ha superado el límite (no hace nada si falta el binding). */
+async function rateLimit(limiter: RateLimit | undefined, request: Request, message: string): Promise<void> {
+  if (!limiter) return;
+  const ip = request.headers.get('cf-connecting-ip') ?? 'local';
+  const { success } = await limiter.limit({ key: ip });
+  if (!success) throw new HttpError(429, message);
+}
+
 function requireAdmin(request: Request, env: Env): void {
   if (!env.ADMIN_PASSWORD) throw new HttpError(503, 'Falta configurar ADMIN_PASSWORD');
   const header = request.headers.get('authorization') ?? '';
@@ -204,6 +215,7 @@ async function route(request: Request, env: Env, url: URL): Promise<Response> {
   if (method === 'POST' && parts[0] === 'requests' && parts.length === 1) {
     const body = await readJson<Record<string, unknown>>(request);
     if (body['website']) return json({ ok: true }); // campo trampa contra bots
+    await rateLimit(env.FORM_LIMITER, request, 'Has enviado varias solicitudes seguidas. Espera un minuto y vuelve a intentarlo.');
     if (body['consent'] !== true) throw new HttpError(400, 'Hace falta aceptar la política de privacidad');
     const type = oneOf(body['type'], REQUEST_TYPES, 'tipo');
     const name = text(body['name'], 'nombre', { max: 100 });
@@ -228,6 +240,7 @@ async function route(request: Request, env: Env, url: URL): Promise<Response> {
 
   // ---------- Backoffice ----------
   if (parts[0] === 'admin') {
+    await rateLimit(env.ADMIN_LIMITER, request, 'Demasiados intentos. Espera un minuto.');
     requireAdmin(request, env);
 
     if (method === 'POST' && parts[1] === 'login' && parts.length === 2) {
@@ -326,6 +339,8 @@ async function route(request: Request, env: Env, url: URL): Promise<Response> {
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
+    const ficha = url.pathname.match(/^\/animales\/(\d+)\/?$/);
+    if (ficha && request.method === 'GET') return animalPage(request, env, url, Number(ficha[1]));
     if (!url.pathname.startsWith('/api/')) return env.ASSETS.fetch(request);
     try {
       return await route(request, env, url);
@@ -336,3 +351,46 @@ export default {
     }
   },
 } satisfies ExportedHandler<Env>;
+
+/**
+ * Ficha pública de un animal: la misma web Angular, pero con título, descripción e imagen
+ * del animal en las etiquetas <meta>, para que se vea bien al compartir el enlace (WhatsApp, Facebook)
+ * y en Google. Si algo falla, se sirve la página tal cual.
+ */
+async function animalPage(request: Request, env: Env, url: URL, id: number): Promise<Response> {
+  const page = await env.ASSETS.fetch(request);
+  try {
+    const row = await env.DB.prepare('SELECT * FROM animals WHERE id = ?').bind(id).first<AnimalRow>();
+    if (!row) return page;
+    const a = toAnimal(row);
+    const female = a.sex === 'female';
+    const kind = a.species === 'dog' ? (female ? 'Perra' : 'Perro') : (female ? 'Gata' : 'Gato');
+    const status = a.status === 'adopted' ? ` (ya ${female ? 'adoptada' : 'adoptado'})` : a.status === 'reserved' ? ' (reservado)' : '';
+    const title = `${a.name}${status} · ${kind} en adopción · APANOT`;
+    const summary = a.description.replace(/\s+/g, ' ').trim();
+    const description = summary.length > 160 ? summary.slice(0, 157).trimEnd() + '…' : summary ||
+      `${a.name} busca hogar en el refugio APANOT de Icod de los Vinos (Tenerife).`;
+    const pageUrl = `${url.origin}/animales/${id}`;
+    const image = a.photoUrl ? url.origin + a.photoUrl : null;
+    const setContent = (value: string) => ({ element: (el: Element) => { el.setAttribute('content', value); } });
+    return new HTMLRewriter()
+      .on('title', { element: (el) => { el.setInnerContent(title); } })
+      .on('meta[name="description"]', setContent(description))
+      .on('meta[property="og:title"]', setContent(title))
+      .on('meta[property="og:description"]', setContent(description))
+      .on('head', {
+        element: (el) => {
+          el.append(`<link rel="canonical" href="${pageUrl}">`, { html: true });
+          el.append(`<meta property="og:url" content="${pageUrl}">`, { html: true });
+          if (image) {
+            el.append(`<meta property="og:image" content="${image}">`, { html: true });
+            el.append('<meta name="twitter:card" content="summary_large_image">', { html: true });
+          }
+        },
+      })
+      .transform(page);
+  } catch (err) {
+    console.error(err);
+    return page;
+  }
+}

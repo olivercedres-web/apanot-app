@@ -1,6 +1,6 @@
 import { HttpClient, HttpParams } from '@angular/common/http';
 import { Injectable, inject } from '@angular/core';
-import { Observable } from 'rxjs';
+import { Observable, from, switchMap } from 'rxjs';
 import { AdoptionRequest, Animal, AnimalFilters, AnimalInput, NewRequest, RequestStatus } from './models';
 
 /** Acceso a la API pública y del backoffice (`/api`). */
@@ -49,10 +49,15 @@ export class ApiService {
     return this.http.delete<{ ok: boolean }>(`/api/admin/animals/${id}`);
   }
 
+  /** Sube la foto ya reducida en el navegador (máx. 1600 px), para que la web pública cargue rápido. */
   uploadPhoto(id: number, file: File): Observable<Animal> {
-    const form = new FormData();
-    form.append('photo', file);
-    return this.http.post<Animal>(`/api/admin/animals/${id}/photo`, form);
+    return from(shrinkPhoto(file)).pipe(
+      switchMap((photo) => {
+        const form = new FormData();
+        form.append('photo', photo);
+        return this.http.post<Animal>(`/api/admin/animals/${id}/photo`, form);
+      }),
+    );
   }
 
   requests(status?: RequestStatus): Observable<AdoptionRequest[]> {
@@ -62,6 +67,34 @@ export class ApiService {
 
   updateRequestStatus(id: number, status: RequestStatus): Observable<{ ok: boolean }> {
     return this.http.patch<{ ok: boolean }>(`/api/admin/requests/${id}`, { status });
+  }
+}
+
+const MAX_PHOTO_SIDE = 1600;
+
+/**
+ * Reduce la foto a MAX_PHOTO_SIDE px por el lado largo y la pasa a JPEG.
+ * createImageBitmap respeta la orientación EXIF de las fotos del móvil.
+ * Si algo falla o el resultado no es más ligero, se sube el archivo original.
+ */
+async function shrinkPhoto(file: File): Promise<File> {
+  try {
+    const bitmap = await createImageBitmap(file);
+    const scale = Math.min(1, MAX_PHOTO_SIDE / Math.max(bitmap.width, bitmap.height));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.round(bitmap.width * scale);
+    canvas.height = Math.round(bitmap.height * scale);
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return file;
+    ctx.fillStyle = '#fff'; // fondo blanco para PNG con transparencia
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    bitmap.close();
+    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.85));
+    if (!blob || blob.size >= file.size) return file;
+    return new File([blob], file.name.replace(/\.[^.]+$/, '') + '.jpg', { type: 'image/jpeg' });
+  } catch {
+    return file;
   }
 }
 
